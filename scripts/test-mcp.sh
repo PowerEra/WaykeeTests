@@ -204,11 +204,12 @@ ok("Initialized notification sent")
 section("2. Prompts")
 
 r = mcp_call(2, "prompts/list", {})
-pname = get(r, "result.prompts.0.name")
-if pname == "waykee-onboarding":
-    ok("prompts/list → waykee-onboarding")
+prompts_list = get(r, "result.prompts") or []
+prompt_names = [p.get("name") for p in prompts_list]
+if "waykee-onboarding" in prompt_names:
+    ok(f"prompts/list → waykee-onboarding found ({len(prompts_list)} prompts)")
 else:
-    fail("prompts/list", f"Expected waykee-onboarding, got '{pname}'")
+    fail("prompts/list", f"waykee-onboarding not in {prompt_names}")
 
 r = mcp_call(3, "prompts/get", {"name": "waykee-onboarding"})
 role = get(r, "result.messages.0.role")
