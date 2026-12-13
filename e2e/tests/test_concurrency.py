@@ -9,9 +9,8 @@ from lib.client import Api
 
 pytestmark = pytest.mark.concurrency
 N = 10
-DEADLOCK_BUG = ("BUG #308101: escrituras concurrentes en la misma conversación (POST /messages, bridge-send, "
-                "questions/ask) -> deadlock SQL 1205 en los triggers de wk2_conversation_messages, HTTP 500 sin "
-                "reintento. Reportado al PM #307894; no se arregla aquí.")
+# #308107 arregló el deadlock SQL 1205 de las escrituras concurrentes a una misma conversación
+# (POST /messages, bridge-send, questions/ask). Un 500 aquí ya es regresión.
 
 
 def test_parallel_posts_same_conversation(apis, reg):
@@ -27,17 +26,16 @@ def test_parallel_posts_same_conversation(apis, reg):
 
     with ThreadPoolExecutor(N) as ex:
         res = list(ex.map(post, range(N)))
-    assert all(code in (200, 201, 500) for code, _ in res), res
-    ids = [mid for code, mid in res if code in (200, 201)]
+    assert all(code in (200, 201) for code, _ in res), res
+    ids = [mid for _, mid in res]
     assert len(set(ids)) == len(ids) and min(ids) >= env.MIN_ID
     msgs = [m for m in apis["user"].messages(wk) if f"e2e conc {tag} #" in m["content"]]
-    # lo confirmado está, sin duplicados; un 500 no deja mensaje fantasma
+    # todos están, sin duplicados ni fantasmas
     assert sorted(m["id"] for m in msgs) == sorted(ids)
-    # el orden del hilo es consistente con los Ids (nada se reordena ni se duplica)
-    order = [m["id"] for m in msgs]
-    assert order == sorted(order) or order == sorted(order, reverse=True)
-    if len(ids) < N:
-        pytest.xfail(f"{N - len(ids)}/{N} con 500. " + DEADLOCK_BUG)
+    # El hilo va por hora de envío, con desempate por Id. La hora la pone el API al recibir; en paralelo
+    # el Id lo da el orden en que cada escritor obtiene la conversación, así que no tienen por qué coincidir.
+    keys = [(m["sent_date"], m["id"]) for m in msgs]
+    assert keys == sorted(keys) or keys == sorted(keys, reverse=True), keys
 
 
 def test_ask_with_same_client_key_is_idempotent(apis, reg):
@@ -50,20 +48,14 @@ def test_ask_with_same_client_key_is_idempotent(apis, reg):
     with ThreadPoolExecutor(4) as ex:
         res = list(ex.map(lambda _: Api(tok, "user").post("/waykee/questions/ask", json=body), range(4)))
     ok = [r for r in res if r.status_code in (200, 201)]
-    assert ok and all(r.status_code in (200, 201, 500) for r in res), [r.status_code for r in res]
+    assert len(ok) == len(res), [r.status_code for r in res]
     ids = {r.json().get("data", r.json())["id"] for r in ok}
     assert len(ids) == 1, f"la misma ClientKey creó varias preguntas: {ids}"
     # una sola pregunta abierta para esa llave; se retira al terminar
     ref = ok[0].json().get("data", ok[0].json())["shortRef"]
     assert u.post(f"/waykee/questions/{ref}/cancel").status_code == 200
-    if len(ok) < len(res):
-        pytest.xfail(f"{len(res) - len(ok)}/{len(res)} con 500. " + DEADLOCK_BUG)
 
 
-@pytest.mark.xfail(strict=False, reason=(
-    "BUG #308101: bridge-send en paralelo sobre el mismo par -> deadlock SQL 1205 dentro de un trigger "
-    "(3616), HTTP 500, y escritura a medias: el original queda en el origen sin su espejo en el destino. "
-    "Reproduce con o sin bridge previo. No se arregla aquí; se reporta al PM #307894."), raises=AssertionError)
 def test_parallel_bridge_sends(apis, reg):
     u = apis["user"]
     a, b = u.create_task(reg, "e2e conc bridge A"), u.create_task(reg, "e2e conc bridge B")
@@ -82,6 +74,28 @@ def test_parallel_bridge_sends(apis, reg):
     bridge_ids = {r.json().get("data", r.json())["bridgeId"] for r in res}
     assert len(bridge_ids) == 1, f"bridges duplicados por carrera: {bridge_ids}"
     assert len(mirror) == 5
+
+
+def test_parallel_bridge_sends_both_directions(apis, reg):
+    """A->B y B->A a la vez: el bridge bloquea las dos conversaciones en el mismo orden (#308107)."""
+    u = apis["user"]
+    a, b = u.create_task(reg, "e2e conc bidir A"), u.create_task(reg, "e2e conc bidir B")
+    assert u.bridge_send(a["waykeeId"], b["waykeeId"], "e2e bidir abre", Category="info").status_code == 201
+    tag = uuid.uuid4().hex[:8]
+    tok = env.secret(env.TOKEN_ENV["user"])
+    pairs = [(a, b) if i % 2 == 0 else (b, a) for i in range(6)]
+
+    def send(i):
+        src, dst = pairs[i]
+        return Api(tok, "user").bridge_send(src["waykeeId"], dst["waykeeId"], f"e2e bidir {tag} #{i}", Category="info")
+
+    with ThreadPoolExecutor(6) as ex:
+        res = list(ex.map(send, range(6)))
+    assert all(r.status_code == 201 for r in res), [(r.status_code, r.text[:120]) for r in res]
+    # cada envío deja su original y su espejo: 6 copias en cada lado
+    in_a = [m for m in u.messages(a["waykeeId"]) if f"e2e bidir {tag}" in m["content"]]
+    in_b = [m for m in u.messages(b["waykeeId"]) if f"e2e bidir {tag}" in m["content"]]
+    assert len(in_a) == len(in_b) == 6, (len(in_a), len(in_b))
 
 
 def test_bridge_cycle_rejected(apis, reg):
