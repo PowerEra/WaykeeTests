@@ -137,7 +137,6 @@ MUTATIONS = {
     "db_host_prod": [r"(?i)(server|data source)=[^;]+", r"\1=dbprod.powerera.com"],
     "catalog_waykee_dev": [r"(?i)(database|initial catalog)=[^;]+", r"\1=waykee_dev"],
     "catalog_wrong": [r"(?i)(database|initial catalog)=[^;]+", r"\1=waykee_e2e_x"],
-    "password_unresolved_marker": [r"(?i)(password|pwd)=[^;]+", r"\1=" + FAKE_MARKER],
 }
 # El mutador corre en el host; recibe la ruta real, la copia mutada y (regex, reemplazo) o "mode644".
 MUTATOR = ("import json,re,sys,os\n"
@@ -145,6 +144,8 @@ MUTATOR = ("import json,re,sys,os\n"
            "t=open(src).read()\n"
            "if kind=='env_prod':\n"
            "    c=json.loads(t); c.setdefault('Waykee',{})['Environment']='Production'; t=json.dumps(c)\n"
+           "elif kind.startswith('marker:'):\n"
+           "    c=json.loads(t); c['E2eProbe']=kind[7:]; t=json.dumps(c)\n"
            "elif kind not in ('control','mode644'):\n"
            "    p,r=json.loads(kind); t=re.sub(p,lambda m: m.expand(r),t)\n"
            "open(dst,'w').write(t); os.chmod(dst,0o644 if kind=='mode644' else 0o600)\n")
@@ -153,11 +154,12 @@ MUTATOR = ("import json,re,sys,os\n"
 def _guard(component, kind):
     files = {"api": ["/var/www/waykee-e2e/api/appsettings.json"],
              "web": ["/var/www/waykee-e2e/web/appsettings.json", "/var/www/waykee-e2e/web/appsettings.Production.json"]}[component]
-    arg = kind if kind in ("control", "mode644", "env_prod") else json.dumps(MUTATIONS[kind])
+    arg = kind if kind in ("control", "mode644", "env_prod") or kind.startswith("marker:") else json.dumps(MUTATIONS[kind])
     steps = ["umask 077", "d=$(mktemp -d /tmp/wk-e2e-guard.XXXXXX)", f"printf '%s' {shlex.quote(MUTATOR)} > $d/m.py"]
     copies = []
     for i, f in enumerate(files):
-        k = arg if i == 0 else "control"  # se muta solo el primero; el resto se copia tal cual
+        # se muta solo el archivo que manda (el último: en la Web, appsettings.Production.json gana)
+        k = arg if i == len(files) - 1 else "control"
         steps.append(f"python3 $d/m.py {f} $d/{i}.json {shlex.quote(k)}")
         copies.append(f"$d/{i}.json")
     steps.append(f"/usr/local/bin/waykee-e2e-guard {component} {' '.join(copies)} >$d/out 2>&1; r=$?")
@@ -174,7 +176,7 @@ def test_guard_control_accepts_real_config(component):
     assert rc == 0, out[-400:]
 
 
-@pytest.mark.parametrize("kind", sorted(MUTATIONS) + ["env_prod", "mode644"])
+@pytest.mark.parametrize("kind", sorted(MUTATIONS) + ["env_prod", "mode644", "marker:" + FAKE_MARKER])
 @pytest.mark.parametrize("component", ["api", "web"])
 def test_guard_rejects_bad_db_or_config(component, kind):
     if component == "web" and kind == "env_prod":
@@ -183,14 +185,17 @@ def test_guard_rejects_bad_db_or_config(component, kind):
     assert rc == 78, out[-400:]
 
 
-@pytest.mark.xfail(strict=True, reason="hallazgo #308101: la guarda no valida la contraseña ni la conectividad; "
-                                       "una credencial vieja o mala solo se detecta al arrancar el API")
-def test_guard_detects_wrong_password():
-    MUTATIONS["password_wrong"] = [r"(?i)(password|pwd)=[^;]+", r"\1=e2e-wrong-" + uuid.uuid4().hex[:8]]
+@pytest.mark.xfail(strict=True, reason="hallazgo #308101: la guarda no valida la contraseña ni la conectividad "
+                                       "(ni un marcador sin resolver dentro de la cadena); una credencial mala "
+                                       "solo se detecta al arrancar el API")
+@pytest.mark.parametrize("pwd", ["wrong", "marker"])
+def test_guard_detects_bad_password(pwd):
+    val = FAKE_MARKER if pwd == "marker" else "e2e-wrong-" + uuid.uuid4().hex[:8]
+    MUTATIONS["password_bad"] = [r"(?i)(password|pwd)=[^;]+", r"\1=" + val]
     try:
-        rc, _ = _guard("api", "password_wrong")
+        rc, _ = _guard("api", "password_bad")
     finally:
-        MUTATIONS.pop("password_wrong")
+        MUTATIONS.pop("password_bad")
     assert rc == 78
 
 
