@@ -144,8 +144,8 @@ def test_upload_attachment(apis, reg):
     content = b"e2e,attachment\n1,2\n"
     r = u.post("/waykee/messages/upload", files={"file": ("e2e.csv", io.BytesIO(content), "text/csv")},
                data={"waykeeId": str(t["waykeeId"]), "messageContent": "adjunto e2e"})
-    # El upload responde 200 {success, messageId, attachments[]} (el pack WaykeeAPI documenta 201 {data}).
-    assert r.status_code in (200, 201), r.text[:300]
+    # Contrato (#308109): 200 con JSON plano {success, messageId, attachments[], attachmentId, downloadUrl, ...}, sin {status,data}.
+    assert r.status_code == 200, r.text[:300]
     d = r.json()
     assert d["success"] is True and d["messageId"] >= env.MIN_ID
     assert [a["fileName"] for a in d["attachments"]] == ["e2e.csv"]
