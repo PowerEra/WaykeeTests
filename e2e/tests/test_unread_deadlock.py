@@ -10,7 +10,8 @@ wk2_waykees primero. Aquí los escritores usan el SQL del API ya arreglado (conv
 
 Va directo a la base, no por HTTP, así que corre solo con WK_E2E_DB_CONC=1 y las credenciales de base en
 WK_E2E_DB_USER / WK_E2E_DB_PASS. Falla cerrado: solo dbdev y solo la base waykee_e2e (o una desechable
-wk_308125_*); nunca producción ni waykee_dev. Deja datos sintéticos (cuenta 'E2E-308125', se reutiliza).
+wk_308125_*); nunca producción ni waykee_dev. Cada corrida crea su cuenta 'E2E-308125-<id>' y la borra al terminar,
+aunque falle.
 """
 import collections
 import datetime
@@ -18,6 +19,7 @@ import os
 import random
 import threading
 import time
+import uuid
 
 import pytest
 
@@ -34,6 +36,7 @@ NCONV = 4
 # Mismo fragmento que WaykeeAPI Helpers/ConversationLock.Sql y la Web (#308125).
 LOCK = "IF EXISTS (SELECT 1 FROM dbo.wk2_waykees WITH (UPDLOCK, ROWLOCK) WHERE Id = ?) SET NOCOUNT ON;"
 DEADLOCK_CODES = ("1205", "3616")
+RUN_PREFIX = "E2E-308125-"   # cuenta y asuntos de cada corrida: E2E-308125-<8 hex>
 
 
 def _db_name():
@@ -56,6 +59,9 @@ def _conn():
 
 @pytest.fixture(scope="module")
 def world():
+    """Crea una cuenta y NCONV conversaciones marcadas con el id de esta corrida y las borra al terminar,
+    aunque la prueba falle. Remitentes solo de usuarios del seed (>= 900000) y sin valores en columnas de
+    secreto (las tres son NOT NULL: van vacías), para que el verify de waykee_e2e siga en verde."""
     c = _conn()
     humans = [r[0] for r in c.execute(
         "SELECT TOP 3 user_id_int FROM up_users WHERE user_id_int >= 900000 AND IsRobot = 0 ORDER BY user_id_int")]
@@ -64,29 +70,69 @@ def world():
     assert len(humans) == 3 and bot, "faltan usuarios sintéticos >= 900000"
     fixed = bool(c.execute("SELECT CASE WHEN OBJECT_DEFINITION(OBJECT_ID('dbo.usp_wk2_UnreadMarkRead')) "
                            "LIKE '%#308125%' THEN 1 ELSE 0 END").fetchval())
-    acc = c.execute("SELECT Id FROM wk2_whatsapp_accounts WHERE DisplayName = 'E2E-308125'").fetchval()
-    if not acc:
+    run = f"{RUN_PREFIX}{uuid.uuid4().hex[:8]}"
+    created = {"acc": None, "ws": []}
+    try:
         org = c.execute("SELECT TOP 1 Id FROM wk2_organizations ORDER BY CASE WHEN Id >= 900000 THEN 0 ELSE 1 END, Id").fetchval()
-        acc = c.execute("""SET NOCOUNT ON; INSERT INTO wk2_whatsapp_accounts (DisplayName, PhoneNumberId, OwnerUserId,
-            SecretOwnerUserId, AccessTokenSecretName, AppSecretSecretName, VerifyTokenSecretName, DefaultOwnerUserId,
-            CreatedById, OrganizationId, SharedUnread, IsActive) OUTPUT INSERTED.Id
-            VALUES ('E2E-308125', 'e2e308125', ?, ?, 'x', 'x', 'x', ?, ?, ?, 1, 0)""",
-                        humans[0], humans[0], bot, humans[0], org).fetchval()
-    ws = [r[0] for r in c.execute("SELECT WaykeeId FROM wk2_whatsapp_conversations WHERE AccountId = ? ORDER BY WaykeeId", acc)]
-    while len(ws) < NCONV:
-        w = c.execute("SET NOCOUNT ON; INSERT INTO wk2_waykees (Subject, WaykeeTypeId, CreatedById) OUTPUT INSERTED.Id "
-                      "VALUES (?, 30, ?)", f"e2e 308125 conv {len(ws)}", humans[0]).fetchval()
-        c.execute("INSERT INTO wk2_whatsapp_conversations (WaykeeId, AccountId, ContactPhoneHash, ContactPhoneEnc, MaskedPhone) "
-                  "VALUES (?, ?, CAST(NEWID() AS varbinary(16)), 0x00, '+52***308125')", w, acc)
-        for u in humans + [bot]:
-            c.execute("INSERT INTO wk2_conversation_subscribers (WaykeeId, UserId, IsSubscribed) VALUES (?, ?, 1)", w, u)
-        c.execute("INSERT INTO wk2_conversation_ownership (WaykeeId, ActiveOwnerUserId) VALUES (?, ?)", w, humans[0])
-        for _ in range(20):
-            c.execute("INSERT INTO wk2_conversation_messages (WaykeeId, MessageText, SentDate, UserId, MessageType) "
-                      "VALUES (?, 'hola', GETUTCDATE(), 0, 3)", w)
-        ws.append(w)
-    c.close()
-    return {"ws": ws, "humans": humans, "bot": bot, "fixed": fixed}
+        created["acc"] = c.execute("""SET NOCOUNT ON; INSERT INTO wk2_whatsapp_accounts (DisplayName, PhoneNumberId,
+            OwnerUserId, SecretOwnerUserId, AccessTokenSecretName, AppSecretSecretName, VerifyTokenSecretName,
+            DefaultOwnerUserId, CreatedById, OrganizationId, SharedUnread, IsActive) OUTPUT INSERTED.Id
+            VALUES (?, ?, ?, ?, '', '', '', ?, ?, ?, 1, 0)""",
+                                   run, run, humans[0], humans[0], bot, humans[0], org).fetchval()
+        for i in range(NCONV):
+            w = c.execute("SET NOCOUNT ON; INSERT INTO wk2_waykees (Subject, WaykeeTypeId, CreatedById) OUTPUT INSERTED.Id "
+                          "VALUES (?, 30, ?)", f"{run} conv {i}", humans[0]).fetchval()
+            created["ws"].append(w)
+            c.execute("INSERT INTO wk2_whatsapp_conversations (WaykeeId, AccountId, ContactPhoneHash, ContactPhoneEnc, "
+                      "MaskedPhone, IsTest) VALUES (?, ?, CAST(NEWID() AS varbinary(16)), 0x00, '+52***308125', 1)",
+                      w, created["acc"])
+            for u in humans + [bot]:
+                c.execute("INSERT INTO wk2_conversation_subscribers (WaykeeId, UserId, IsSubscribed) VALUES (?, ?, 1)", w, u)
+            c.execute("INSERT INTO wk2_conversation_ownership (WaykeeId, ActiveOwnerUserId) VALUES (?, ?)", w, humans[0])
+            for _ in range(20):
+                c.execute("INSERT INTO wk2_conversation_messages (WaykeeId, MessageText, SentDate, UserId, from_name, "
+                          "MessageType) VALUES (?, 'hola', GETUTCDATE(), ?, 'cliente', 3)", w, bot)
+        yield {"ws": created["ws"], "humans": humans, "bot": bot, "fixed": fixed, "run": run}
+    finally:
+        c.close()
+        _teardown(created)
+
+
+# Hijas antes que padres. Las filas de no leídos las crean los triggers de mensajes y suscriptores.
+_TEARDOWN = [
+    "DELETE FROM wk2_unread_summary WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_conversation_messages WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_conversation_subscribers WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_conversation_ownership WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_unread_summary WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_whatsapp_conversations WHERE WaykeeId IN ({ws})",
+    "DELETE FROM wk2_waykees WHERE Id IN ({ws})",
+]
+
+
+def _teardown(created):
+    """Borra exactamente lo que creó esta corrida (ids capturados al insertarlos), en una transacción."""
+    ws = [int(w) for w in created["ws"]]
+    if not ws and not created["acc"]:
+        return
+    c = _conn()
+    c.autocommit = False
+    try:
+        cur = c.cursor()
+        if ws:
+            ids = ",".join(str(w) for w in ws)
+            for sql in _TEARDOWN:
+                cur.execute(sql.format(ws=ids))
+        if created["acc"]:
+            cur.execute("DELETE FROM wk2_whatsapp_accounts WHERE Id = ? AND DisplayName LIKE ?",
+                        created["acc"], RUN_PREFIX + "%")
+            assert cur.rowcount == 1, f"teardown: la cuenta {created['acc']} no se borró"
+        c.commit()
+    except Exception:
+        c.rollback()
+        raise
+    finally:
+        c.close()
 
 
 def _tx(c, fn):
@@ -119,7 +165,7 @@ def _ops(bot):
             cur.execute("SELECT WaykeeId FROM wk2_whatsapp_conversations WITH (UPDLOCK, HOLDLOCK) WHERE WaykeeId = ?", w)
             cur.fetchall()
             cur.execute("INSERT INTO wk2_conversation_messages (WaykeeId, MessageText, SentDate, UserId, from_name, "
-                        "MessageType) VALUES (?, 'msg cliente', GETUTCDATE(), 0, 'cliente', 3)", w)
+                        "MessageType) VALUES (?, 'msg cliente', GETUTCDATE(), ?, 'cliente', 3)", w, bot)
             cur.execute("EXEC dbo.usp_wk2_whatsapp_awaiting_refresh @WaykeeId = ?", w)
             cur.execute("UPDATE wk2_whatsapp_conversations SET LastInboundUtc = GETUTCDATE() WHERE WaykeeId = ?", w)
         _tx(c, f)
