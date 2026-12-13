@@ -185,11 +185,10 @@ def test_guard_rejects_bad_db_or_config(component, kind):
     assert rc == 78, out[-400:]
 
 
-@pytest.mark.xfail(strict=True, reason="hallazgo #308101: la guarda no valida la contraseña ni la conectividad "
-                                       "(ni un marcador sin resolver dentro de la cadena); una credencial mala "
-                                       "solo se detecta al arrancar el API")
 @pytest.mark.parametrize("pwd", ["wrong", "marker"])
 def test_guard_detects_bad_password(pwd):
+    # La guarda hace un login de prueba y sale 78 si la credencial falla, incluido un marcador
+    # sin resolver (#308109; antes xfail estricto de #308101).
     val = FAKE_MARKER if pwd == "marker" else "e2e-wrong-" + uuid.uuid4().hex[:8]
     MUTATIONS["password_bad"] = [r"(?i)(password|pwd)=[^;]+", r"\1=" + val]
     try:

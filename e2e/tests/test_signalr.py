@@ -2,6 +2,7 @@
 import uuid
 
 import pytest
+import requests
 from conftest import web_login
 from lib import env
 from lib.signalr import HubClient, HubError, payload_has_message
@@ -30,9 +31,21 @@ def hubs():
         c.close()
 
 
-def test_hub_anonymous_connection_is_dropped():
-    # El negotiate anónimo responde 200, pero el servidor cierra la conexión al conectar
-    # (OnConnectedAsync exige identidad) y ningún método se puede invocar.
+def _api_version():
+    v = requests.get(env.base_url() + "/api/waykee/version", timeout=10).json().get("version", "0")
+    return tuple(int(x) for x in v.split(".")[:3])
+
+
+def test_hub_anonymous_negotiate_is_401():
+    # Contrato (#308109, API 1.3.400+): sin token de usuario el negotiate responde 401 + WWW-Authenticate: Bearer.
+    # Antes respondía 200 y OnConnectedAsync cortaba la conexión; en un API viejo se acepta ese comportamiento.
+    r = requests.post(API_HUB + "/negotiate?negotiateVersion=1", timeout=10)
+    if _api_version() >= (1, 3, 400):
+        assert r.status_code == 401, r.text[:200]
+        assert r.headers.get("WWW-Authenticate", "").startswith("Bearer")
+        bad = requests.post(API_HUB + "/negotiate?negotiateVersion=1", headers={"Authorization": "Bearer e2e-basura"}, timeout=10)
+        assert bad.status_code == 401 and 'error="invalid_token"' in bad.headers.get("WWW-Authenticate", "")
+        return
     c = HubClient(API_HUB).connect()
     try:
         with pytest.raises(HubError):
